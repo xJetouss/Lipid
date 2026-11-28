@@ -967,50 +967,120 @@
                 return m ? parseFloat(m[0]) : NaN;
             }
 
-            // Tabelle zeilenweise lesen (Zellen per Tab getrennt):
-            // Name (ggf. mit ", Einheit") | Normbereich | Wert(e)
-            // Normbereich-Zellen ("<200", ">45.0") werden übersprungen,
-            // genommen wird der erste echte Messwert der Zeile.
+            // ---------- Laborwerte erkennen ----------
+            // Grundregel: ein Feld wird nur überschrieben, wenn für genau dieses
+            // Feld ein aktueller Messwert gefunden wurde. Normbereiche ("<200",
+            // ">45.0", "3,5-5,0") und ältere Datumsspalten zählen nicht.
+            const labIsRange = (x) =>
+                /^[<>≤≥]\s*-?\d/.test(x || "") ||
+                /^\d+([.,]\d+)?\s*[-–]\s*\d/.test(x || "");
+            const labIsVal = (x) => /^-?\d/.test(x || "") && !labIsRange(x);
+
+            // "Cholesterin (gesamt), mg/dl" → { name, unit }
+            function labSplitLabel(cell) {
+                const m = String(cell).match(/^(.*?),\s*([^,]{1,12})$/);
+                return m
+                    ? { name: m[1].toLowerCase(), unit: m[2] }
+                    : { name: String(cell).toLowerCase(), unit: "" };
+            }
+
+            // Wert-Zelle + Einheit → Kandidat (oder null)
+            function labCandidate(f, cell, labelUnit, nextCell) {
+                const v = labNumber(cell);
+                if (isNaN(v)) return null;
+                let unit = String(cell)
+                    .replace(/^-?[\d.,]+/, "")
+                    .replace(/[+*!↑↓]/g, "")
+                    .trim();
+                if (!unit) unit = labelUnit || "";
+                if (!unit) {
+                    const nx = nextCell || "";
+                    if (nx.length <= 14 && !/\d/.test(nx)) unit = nx;
+                }
+                unit = unit.toLowerCase().replace(/[µμ]/g, "u");
+                const val = f.conv(v, unit);
+                if (!isFinite(val)) return null;
+                // Bei mehreren Zeilen (Lp(a) nmol/l + mg/dl, HbA1c % + mmol/mol)
+                // die Zeile in mg/dl bzw. % bevorzugen
+                const pref = unit.includes("mg/dl") || unit === "%";
+                return { key: f.key, val: String(val), pref };
+            }
+
+            function labBetter(best, c) {
+                return c && (!best || (c.pref && !best.pref)) ? c : best;
+            }
+
+            // Tabelle mit Tabs: Name | Normbereich | Datum 1 | Datum 2 …
             function labParseRows(txt) {
                 const out = {};
                 const rows = String(txt)
                     .split(/\r?\n/)
                     .map((l) => l.split("\t").map((c) => c.trim()));
-                const isVal = (x) => /^-?\d/.test(x || "");
+
+                // Spalte des neuesten Datums aus der Kopfzeile
+                let col = -1,
+                    newest = -Infinity;
+                rows.forEach((r) =>
+                    r.forEach((c, j) => {
+                        const d = c.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})$/);
+                        if (!d) return;
+                        let y = +d[3];
+                        if (y < 100) y += 2000;
+                        const t = Date.UTC(y, d[2] - 1, d[1]);
+                        if (t > newest) {
+                            newest = t;
+                            col = j;
+                        }
+                    }),
+                );
 
                 LAB_FIELDS.forEach((f) => {
                     let best = null;
                     rows.forEach((r) => {
                         const li = r.findIndex((c) => /[a-zäöü]/i.test(c));
                         if (li < 0) return;
-                        // "Cholesterin (gesamt), mg/dl" → Name + Einheit
-                        const m = r[li].match(/^(.*?),\s*([^,]{1,12})$/);
-                        const name = (m ? m[1] : r[li]).toLowerCase();
-                        if (!f.test(name)) return;
-
-                        const ci = r.findIndex((c, j) => j > li && isVal(c));
+                        const L = labSplitLabel(r[li]);
+                        if (!f.test(L.name)) return;
+                        // Mit Datumsspalte: nur diese Spalte (leer → nicht überschreiben)
+                        const ci =
+                            col > li
+                                ? labIsVal(r[col])
+                                    ? col
+                                    : -1
+                                : r.findIndex((c, j) => j > li && labIsVal(c));
                         if (ci < 0) return;
-                        const v = labNumber(r[ci]);
-                        if (isNaN(v)) return;
+                        best = labBetter(
+                            best,
+                            labCandidate(f, r[ci], L.unit, r[ci + 1]),
+                        );
+                    });
+                    if (best) out[f.id] = { key: best.key, val: best.val };
+                });
+                return out;
+            }
 
-                        let unit = r[ci]
-                            .replace(/^-?[\d.,]+/, "")
-                            .replace(/[+*!↑↓]/g, "")
-                            .trim();
-                        if (!unit && m) unit = m[2];
-                        if (!unit) {
-                            const nx = r[ci + 1] || "";
-                            if (nx.length <= 14 && !isVal(nx)) unit = nx;
-                        }
-                        unit = unit.toLowerCase().replace(/[µμ]/g, "u");
+            // Ohne Tabs (z. B. gezogen: eine Zelle pro Zeile, leere Zellen fehlen)
+            function labParseTokens(txt) {
+                const out = {};
+                const T = String(txt)
+                    .split(/[\n\r]+/)
+                    .map((x) => x.trim())
+                    .filter(Boolean);
 
-                        const val = f.conv(v, unit);
-                        if (!isFinite(val)) return;
-                        // Bei mehreren Zeilen (z. B. Lp(a) nmol/l + mg/dl, HbA1c % + mmol/mol)
-                        // die Zeile in mg/dl bzw. % bevorzugen
-                        const pref = unit.includes("mg/dl") || unit === "%";
-                        if (!best || (pref && !best.pref))
-                            best = { key: f.key, val: String(val), pref };
+                LAB_FIELDS.forEach((f) => {
+                    let best = null;
+                    T.forEach((x, j) => {
+                        if (!/[a-zäöü]/i.test(x) || x.includes(":")) return;
+                        const L = labSplitLabel(x);
+                        if (!f.test(L.name)) return;
+                        // direkt danach der Wert, höchstens ein Normbereich dazwischen
+                        let k = j + 1;
+                        if (labIsRange(T[k])) k++;
+                        if (!labIsVal(T[k])) return; // kein Wert → nicht überschreiben
+                        best = labBetter(
+                            best,
+                            labCandidate(f, T[k], L.unit, T[k + 1]),
+                        );
                     });
                     if (best) out[f.id] = { key: best.key, val: best.val };
                 });
@@ -1018,40 +1088,7 @@
             }
 
             function labParse(txt) {
-                // Tabellen (mit Tabs) zeilenweise, sonst Fließtext wie bisher
-                if (/\t/.test(txt)) return labParseRows(txt);
-                const T = txt
-                    .split(/[\t\n\r]+/)
-                    .map((x) => x.trim())
-                    .filter(Boolean);
-                const isVal = (x) => /^[<>]?\s*-?\d/.test(x || "");
-                const out = {};
-
-                LAB_FIELDS.forEach((f) => {
-                    const i = T.findIndex(
-                        (x, j) =>
-                            f.test(x.toLowerCase()) &&
-                            !x.includes(":") &&
-                            isVal(T[j + 1]),
-                    );
-                    if (i < 0) return;
-
-                    const cell = T[i + 1];
-                    const v = labNumber(cell);
-                    if (isNaN(v)) return;
-
-                    let unit = cell.replace(/^[<>]?\s*-?[\d.,]+/, "").trim();
-                    if (!unit) {
-                        const nx = T[i + 2] || "";
-                        if (nx.length <= 14 && !isVal(nx)) unit = nx;
-                    }
-                    unit = unit.toLowerCase().replace(/[µμ]/g, "u");
-
-                    const val = f.conv(v, unit);
-                    if (isFinite(val))
-                        out[f.id] = { key: f.key, val: String(val) };
-                });
-                return out;
+                return /\t/.test(txt) ? labParseRows(txt) : labParseTokens(txt);
             }
 
             function labSet(key, val) {
@@ -1080,7 +1117,7 @@
                 );
                 labMessage(
                     fehlt.length
-                        ? `${n} von ${LAB_FIELDS.length} Werten gelesen (zu sehen in der Auswertung). Fehlt: ${fehlt.join(", ")}.`
+                        ? `${n} von ${LAB_FIELDS.length} Werten übernommen (zu sehen in der Auswertung). Nicht in der Tabelle, bleibt unverändert: ${fehlt.join(", ")}.`
                         : `✓ Alle ${LAB_FIELDS.length} Werte gelesen (zu sehen in der Auswertung).`,
                     !fehlt.length,
                 );
